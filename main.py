@@ -3,7 +3,7 @@ import math
 import traceback
 from pathlib import Path
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 from PySide6.QtCore import Qt
@@ -116,7 +116,7 @@ def ensure_right_handed(X: np.ndarray, Y: np.ndarray, Z: np.ndarray) -> Tuple[np
     return X, Y, Z
 
 
-def fit_plane(points: np.ndarray) -> PlaneFitResult:
+def fit_plane(points: np.ndarray, *, reject_collinear: bool = False) -> PlaneFitResult:
     if len(points) < 3:
         raise ValueError("Servono almeno 3 punti per il piano.")
 
@@ -125,6 +125,8 @@ def fit_plane(points: np.ndarray) -> PlaneFitResult:
 
     A = pts - centroid
     _, s, vh = np.linalg.svd(A, full_matrices=False)
+    if reject_collinear and s[1] <= max(EPS, s[0] * EPS):
+        raise ValueError("Punti allineati o coincidenti. Distribuire i punti sulla faccia.")
     normal = normalize(vh[-1])
 
     distances = (pts - centroid) @ normal
@@ -292,6 +294,22 @@ def build_frame_from_origin_x_and_z(origin: np.ndarray, x_direction: np.ndarray,
     R = np.column_stack((X, Y, Z))
 
     return FrameResult(origin=origin, R=R, X=X, Y=Y, Z=Z)
+
+
+def build_frame_from_three_planes(normals: np.ndarray, plane_points: np.ndarray) -> FrameResult:
+    normal_a, normal_b, normal_c = normals
+    edge_ab = np.cross(normal_b, normal_a)
+    edge_length = np.linalg.norm(edge_ab)
+    if edge_length < 1e-6:
+        raise ValueError("Datum A e B quasi paralleli. Verificare lo spigolo A–B.")
+    if abs(np.dot(normal_c, edge_ab / edge_length)) < 1e-6:
+        raise ValueError("Datum C quasi parallelo allo spigolo A–B. Verificare la terza faccia.")
+
+    # Calcola l'intersezione a partire da un punto vicino alle misure.
+    anchor = plane_points.mean(axis=0)
+    offsets = np.sum(normals * (plane_points - anchor), axis=1)
+    origin = anchor + np.linalg.solve(normals, offsets)
+    return build_frame_from_origin_x_and_z(origin, -normal_b, normal_a)
 
 
 def nominal_axis_from_key(key: str) -> np.ndarray:
@@ -505,6 +523,23 @@ def build_angle_output_warning(rotation_mode_label: str, rotation_lines: List[Tu
     ]
 
 
+def build_space_output_lines(
+    t: np.ndarray,
+    rotation_mode_label: str,
+    rotation_lines: List[Tuple[str, float]],
+    angle_output_warning: List[str],
+) -> List[str]:
+    lines = ["OUTPUT FOR MELTIO SPACE", "", "PART TRANSFORM", "", "TRANSLATE"]
+    lines.extend(f"{axis} = {value:.6f}" for axis, value in zip("XYZ", t))
+    lines.extend(["", f"ROTATE ({rotation_mode_label})"])
+    lines.extend(f"{axis} = {value:.6f}" for axis, value in rotation_lines)
+    if angle_output_warning:
+        lines.append("")
+        lines.extend(angle_output_warning)
+    lines.append("")
+    return lines
+
+
 def homogeneous_from_rt(R: np.ndarray, t: np.ndarray) -> np.ndarray:
     T = np.eye(4)
     T[:3, :3] = R
@@ -690,6 +725,35 @@ def create_empty_table(rows: int = 5) -> QTableWidget:
     set_table_headers(table)
     table.itemChanged.connect(validate_cell)
     return table
+
+
+def create_rotation_output_combo() -> QComboBox:
+    combo = QComboBox()
+    combo.addItem("ZYX (attuale)", "zyx")
+    combo.addItem("XYZ", "xyz")
+    combo.addItem("Swap X/Z output", "swap_xz")
+    combo.addItem("XZY (avanzata)", "xzy")
+    combo.addItem("ZXY (avanzata)", "zxy")
+    combo.addItem("YXZ (avanzata, poco probabile in Space)", "yxz")
+    combo.addItem("YZX (avanzata, poco probabile in Space)", "yzx")
+    return combo
+
+
+def save_output_txt(parent: QWidget, content: str):
+    content = content.strip()
+    if not content:
+        QMessageBox.warning(parent, "Salvataggio", "Nessun contenuto da salvare.")
+        return
+
+    path, _ = QFileDialog.getSaveFileName(parent, "Salva output", "", "Text Files (*.txt)")
+    if not path:
+        return
+
+    try:
+        Path(path).write_text(content, encoding="utf-8")
+        QMessageBox.information(parent, "Salvataggio", "File salvato correttamente.")
+    except (OSError, UnicodeError) as e:
+        QMessageBox.critical(parent, "Errore salvataggio", str(e))
 
 
 class ManualDoubleSpinBox(QDoubleSpinBox):
@@ -937,7 +1001,7 @@ class LineInputWidget(QGroupBox):
 
 
 class PlaneInputWidget(QGroupBox):
-    def __init__(self, title: str):
+    def __init__(self, title: str, role: str = "La normale del piano definisce l'asse Z reale."):
         super().__init__(title)
         layout = QVBoxLayout(self)
 
@@ -945,7 +1009,7 @@ class PlaneInputWidget(QGroupBox):
             "Metodo piano:\n"
             "- Inserire 3, 4 o 5 punti del piano reale.\n"
             "- I punti devono essere il più possibile distribuiti.\n"
-            "- La normale del piano definisce l'asse Z reale."
+            f"- {role}"
         )
         info.setWordWrap(True)
         info.setStyleSheet("color: #333;")
@@ -972,13 +1036,15 @@ class PlaneInputWidget(QGroupBox):
         if self.table.rowCount() > 1:
             self.table.removeRow(self.table.rowCount() - 1)
 
-    def get_result(self) -> PlaneFitResult:
+    def get_result(self, *, reject_collinear: bool = False) -> PlaneFitResult:
         pts = read_points_from_table(self.table)
-        return fit_plane(pts)
+        if reject_collinear and not np.isfinite(pts).all():
+            raise ValueError("Inserire coordinate XYZ numeriche finite.")
+        return fit_plane(pts, reject_collinear=reject_collinear)
 
 
 class ThresholdsWidget(QGroupBox):
-    def __init__(self):
+    def __init__(self, keys: Optional[set[str]] = None):
         super().__init__("Soglie qualità")
         layout = QGridLayout(self)
 
@@ -995,6 +1061,9 @@ class ThresholdsWidget(QGroupBox):
             ("xz_cross_warning", "Ortogonalità assi (|Z x X|) warning", 0.10, "Indice di ortogonalità tra asse Z del piano e asse X dei fori."),
             ("xz_cross_critical", "Ortogonalità assi (|Z x X|) critical", 0.01, "Limite critico dell'ortogonalità tra asse Z e asse X."),
         ]
+
+        if keys is not None:
+            rows = [row for row in rows if row[0] in keys]
 
         for r, (key, label, default, help_text) in enumerate(rows):
             sb = ManualDoubleSpinBox()
@@ -1224,14 +1293,7 @@ class MeltioFrameTool(QWidget):
         swap_info.setStyleSheet("color: #555; font-size: 10px;")
         rotation_output_layout.addWidget(swap_info, 2, 0, 1, 2)
 
-        self.rotation_output_mode = QComboBox()
-        self.rotation_output_mode.addItem("ZYX (attuale)", "zyx")
-        self.rotation_output_mode.addItem("XYZ", "xyz")
-        self.rotation_output_mode.addItem("Swap X/Z output", "swap_xz")
-        self.rotation_output_mode.addItem("XZY (avanzata)", "xzy")
-        self.rotation_output_mode.addItem("ZXY (avanzata)", "zxy")
-        self.rotation_output_mode.addItem("YXZ (avanzata, poco probabile in Space)", "yxz")
-        self.rotation_output_mode.addItem("YZX (avanzata, poco probabile in Space)", "yzx")
+        self.rotation_output_mode = create_rotation_output_combo()
         rotation_output_layout.addWidget(QLabel("Convenzione output"), 3, 0)
         rotation_output_layout.addWidget(self.rotation_output_mode, 3, 1)
 
@@ -1476,24 +1538,7 @@ class MeltioFrameTool(QWidget):
         angle_output_warning: List[str],
         quality: QualityReport
     ) -> str:
-        lines = []
-
-        lines.append("OUTPUT FOR MELTIO SPACE")
-        lines.append("")
-        lines.append("PART TRANSFORM")
-        lines.append("")
-        lines.append("TRANSLATE")
-        lines.append(f"X = {t[0]:.6f}")
-        lines.append(f"Y = {t[1]:.6f}")
-        lines.append(f"Z = {t[2]:.6f}")
-        lines.append("")
-        lines.append(f"ROTATE ({rotation_mode_label})")
-        for axis_label, angle_value in rotation_lines:
-            lines.append(f"{axis_label} = {angle_value:.6f}")
-        if angle_output_warning:
-            lines.append("")
-            lines.extend(angle_output_warning)
-        lines.append("")
+        lines = build_space_output_lines(t, rotation_mode_label, rotation_lines, angle_output_warning)
 
         lines.append("REAL DATA")
         lines.append(f"Foro 1 raw = {format_vec(hole1.center_raw)}")
@@ -1570,26 +1615,7 @@ class MeltioFrameTool(QWidget):
         self.output.setStyleSheet(f"background:{color}; font-family: Consolas, monospace; font-size: 12px;")
 
     def save_txt(self):
-        content = self.output.toPlainText().strip()
-        if not content:
-            QMessageBox.warning(self, "Salvataggio", "Nessun contenuto da salvare.")
-            return
-
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Salva output",
-            "",
-            "Text Files (*.txt)"
-        )
-        if not path:
-            return
-
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
-            QMessageBox.information(self, "Salvataggio", "File salvato correttamente.")
-        except Exception as e:
-            QMessageBox.critical(self, "Errore salvataggio", str(e))
+        save_output_txt(self, self.output.toPlainText())
 
 
 # ============================================================
@@ -1821,14 +1847,7 @@ class CylinderFrameTool(QWidget):
         rotation_mode_info.setStyleSheet("color: #333;")
         rotation_output_layout.addWidget(rotation_mode_info, 0, 0, 1, 2)
 
-        self.rotation_output_mode = QComboBox()
-        self.rotation_output_mode.addItem("ZYX (attuale)", "zyx")
-        self.rotation_output_mode.addItem("XYZ", "xyz")
-        self.rotation_output_mode.addItem("Swap X/Z output", "swap_xz")
-        self.rotation_output_mode.addItem("XZY (avanzata)", "xzy")
-        self.rotation_output_mode.addItem("ZXY (avanzata)", "zxy")
-        self.rotation_output_mode.addItem("YXZ (avanzata, poco probabile in Space)", "yxz")
-        self.rotation_output_mode.addItem("YZX (avanzata, poco probabile in Space)", "yzx")
+        self.rotation_output_mode = create_rotation_output_combo()
         rotation_output_layout.addWidget(QLabel("Convenzione output"), 1, 0)
         rotation_output_layout.addWidget(self.rotation_output_mode, 1, 1)
 
@@ -2276,24 +2295,7 @@ class CylinderFrameTool(QWidget):
         angle_output_warning: List[str],
         quality: QualityReport
     ) -> str:
-        lines = []
-
-        lines.append("OUTPUT FOR MELTIO SPACE")
-        lines.append("")
-        lines.append("PART TRANSFORM")
-        lines.append("")
-        lines.append("TRANSLATE")
-        lines.append(f"X = {t[0]:.6f}")
-        lines.append(f"Y = {t[1]:.6f}")
-        lines.append(f"Z = {t[2]:.6f}")
-        lines.append("")
-        lines.append(f"ROTATE ({rotation_mode_label})")
-        for axis_label, angle_value in rotation_lines:
-            lines.append(f"{axis_label} = {angle_value:.6f}")
-        if angle_output_warning:
-            lines.append("")
-            lines.extend(angle_output_warning)
-        lines.append("")
+        lines = build_space_output_lines(t, rotation_mode_label, rotation_lines, angle_output_warning)
 
         lines.append("REAL DATA")
         lines.append(f"Centro cilindro raw = {format_vec(cylinder.center_raw)}")
@@ -2397,26 +2399,373 @@ class CylinderFrameTool(QWidget):
         self.output.setStyleSheet(f"background:{color}; font-family: Consolas, monospace; font-size: 12px;")
 
     def save_txt(self):
-        content = self.output.toPlainText().strip()
-        if not content:
-            QMessageBox.warning(self, "Salvataggio", "Nessun contenuto da salvare.")
-            return
+        save_output_txt(self, self.output.toPlainText())
 
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Salva output",
-            "",
-            "Text Files (*.txt)"
+
+# ============================================================
+# THREE-FACE WINDOW
+# ============================================================
+
+class ThreeFaceFrameTool(QWidget):
+    DEFAULT_SIDES = {"A": "+Z", "B": "-X", "C": "-Y"}
+    SIDE_VECTORS = {
+        "+X": (1, 0, 0), "-X": (-1, 0, 0),
+        "+Y": (0, 1, 0), "-Y": (0, -1, 0),
+        "+Z": (0, 0, 1), "-Z": (0, 0, -1),
+    }
+    POINT_MODES = {
+        "CONTATTO": "Punti di contatto già compensati",
+        "CENTRO_SFERA": "Centri sfera da compensare",
+    }
+
+    def __init__(self, go_home: Callable[[], None]):
+        super().__init__()
+        main_layout = QVBoxLayout(self)
+        header = QHBoxLayout()
+        title = QLabel("Trasforma tre facce")
+        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        header.addWidget(title)
+        header.addStretch()
+        home_btn = QPushButton("Menu iniziale")
+        header.addWidget(home_btn)
+        home_btn.clicked.connect(go_home)
+        main_layout.addLayout(header)
+
+        self.tabs = QTabWidget()
+        main_layout.addWidget(self.tabs)
+        input_tab = QWidget()
+        self.tabs.addTab(input_tab, "Input")
+        input_layout = QVBoxLayout(input_tab)
+        tools_row = QHBoxLayout()
+        import_btn = QPushButton("Import TXT")
+        calculate_input_btn = QPushButton("Calcola trasformazione")
+        tools_row.addWidget(import_btn)
+        tools_row.addWidget(calculate_input_btn)
+        tools_row.addStretch()
+        input_layout.addLayout(tools_row)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        input_layout.addWidget(scroll)
+        content = QWidget()
+        scroll.setWidget(content)
+        content_layout = QVBoxLayout(content)
+        instructions = QLabel(
+            "CAD in Meltio Space con il vertice A–B–C all’origine, A sul piano XY, "
+            "+Z verso l’alto e lo spigolo A–B lungo Y con +X verso il materiale.\n"
+            "TXT con sezioni # DATUM A, # DATUM B e # DATUM C e un punto X Y Z in mm per riga."
         )
-        if not path:
+        instructions.setWordWrap(True)
+        instructions.setStyleSheet("background:#f5f5f5; padding:10px; border:1px solid #ccc;")
+        content_layout.addWidget(instructions)
+
+        probe_group = QGroupBox("Tastatura")
+        probe_layout = QHBoxLayout(probe_group)
+        self.diameter = ManualDoubleSpinBox()
+        self.diameter.setDecimals(6)
+        self.diameter.setRange(0, 1_000_000)
+        probe_layout.addWidget(QLabel("Diametro sfera (mm)"))
+        probe_layout.addWidget(self.diameter)
+        probe_hint = QLabel(
+            "Il diametro serve per i centri sfera. Per ogni faccia scegli il lato da cui hai tastato "
+            "rispetto agli assi del robot."
+        )
+        probe_hint.setWordWrap(True)
+        probe_layout.addWidget(probe_hint, 1)
+        content_layout.addWidget(probe_group)
+
+        face_labels = {
+            "A": ("Datum A · Piano superiore", "La normale del piano orienta l’asse Z."),
+            "B": ("Datum B · Primo piano laterale", "Lo spigolo comune con A orienta l’asse Y."),
+            "C": ("Datum C · Secondo piano laterale", "Il piano individua il vertice sullo spigolo A–B."),
+        }
+        self.plane_widgets = {}
+        self.point_modes = {}
+        self.probe_sides = {}
+        for face, (label, role) in face_labels.items():
+            plane_widget = PlaneInputWidget(label, role)
+            self.plane_widgets[face] = plane_widget
+            content_layout.addWidget(plane_widget)
+
+            point_mode = QComboBox()
+            for key, description in self.POINT_MODES.items():
+                point_mode.addItem(description, key)
+            self.point_modes[face] = point_mode
+
+            side = QComboBox()
+            side.addItems(list(self.SIDE_VECTORS))
+            side.setCurrentText(self.DEFAULT_SIDES[face])
+            self.probe_sides[face] = side
+
+            options = QHBoxLayout()
+            options.addWidget(QLabel("Tipo coordinate"))
+            options.addWidget(point_mode)
+            options.addWidget(QLabel("Lato di tastatura"))
+            options.addWidget(side)
+            options.addStretch()
+            plane_widget.layout().insertLayout(1, options)
+
+        angles_group = QGroupBox("Angoli interni nominali CAD")
+        angles_layout = QHBoxLayout(angles_group)
+        self.nominal_angles = {}
+        for pair in ("AB", "AC", "BC"):
+            angle = ManualDoubleSpinBox()
+            angle.setDecimals(3)
+            angle.setRange(0.001, 179.999)
+            angle.setValue(90.0)
+            angle.setSuffix("°")
+            self.nominal_angles[pair] = angle
+            angles_layout.addWidget(QLabel("–".join(pair)))
+            angles_layout.addWidget(angle)
+        angles_layout.addStretch()
+        content_layout.addWidget(angles_group)
+
+        self.thresholds = ThresholdsWidget({"plane_rms_warning", "plane_rms_critical", "plane_area_warning"})
+        content_layout.addWidget(self.thresholds)
+
+        results_tab = QWidget()
+        self.tabs.addTab(results_tab, "Risultati")
+        results_layout = QVBoxLayout(results_tab)
+        buttons = QHBoxLayout()
+        calculate_btn = QPushButton("Calcola trasformazione")
+        self.save_btn = QPushButton("Salva TXT")
+        clear_btn = QPushButton("Pulisci output")
+        buttons.addWidget(calculate_btn)
+        buttons.addWidget(self.save_btn)
+        buttons.addWidget(clear_btn)
+        buttons.addStretch()
+        results_layout.addLayout(buttons)
+
+        output_options = QHBoxLayout()
+        output_options.addWidget(QLabel("Convenzione output"))
+        self.rotation_output_mode = create_rotation_output_combo()
+        output_options.addWidget(self.rotation_output_mode)
+        output_options.addStretch()
+        results_layout.addLayout(output_options)
+
+        self.output = QTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setLineWrapMode(QTextEdit.NoWrap)
+        results_layout.addWidget(self.output, 1)
+
+        import_btn.clicked.connect(self.import_txt)
+        calculate_input_btn.clicked.connect(self.calculate_all)
+        calculate_btn.clicked.connect(self.calculate_all)
+        self.save_btn.clicked.connect(lambda: save_output_txt(self, self.output.toPlainText()))
+        clear_btn.clicked.connect(self.clear_output)
+        self.rotation_output_mode.currentIndexChanged.connect(self.clear_output)
+        for face, plane_widget in self.plane_widgets.items():
+            table = plane_widget.table
+            table.itemChanged.connect(self.clear_output)
+            table.model().rowsRemoved.connect(self.clear_output)
+            self.point_modes[face].currentIndexChanged.connect(self.update_diameter_enabled)
+            self.point_modes[face].currentIndexChanged.connect(self.clear_output)
+            self.probe_sides[face].currentIndexChanged.connect(self.clear_output)
+        for field in (self.diameter, *self.nominal_angles.values(), *self.thresholds.widgets.values()):
+            field.valueChanged.connect(self.clear_output)
+        self.update_diameter_enabled()
+        self.clear_output()
+
+    def update_diameter_enabled(self):
+        self.diameter.setEnabled(any(mode.currentData() == "CENTRO_SFERA" for mode in self.point_modes.values()))
+
+    def clear_output(self):
+        if self.output.document().isEmpty() and not self.save_btn.isEnabled():
+            return
+        self.output.clear()
+        self.output.setStyleSheet("font-family: Consolas, monospace; font-size: 12px;")
+        self.save_btn.setEnabled(False)
+
+    def import_txt(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Apri file TXT", "", "Text Files (*.txt)")
+        if path:
+            try:
+                lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+                self.parse_txt_lines(lines)
+            except (OSError, ValueError) as e:
+                QMessageBox.critical(self, "Import TXT", str(e))
+
+    def parse_txt_lines(self, lines: List[str]):
+        points = {face: [] for face in self.plane_widgets}
+        face_modes = {f"MODO_{face}": "CONTATTO" for face in points}
+        face_sides = {f"LATO_{face}": side for face, side in self.DEFAULT_SIDES.items()}
+        numeric_fields = {
+            "DIAMETRO_SFERA_MM": self.diameter,
+            **{f"ANGOLO_{pair}": field for pair, field in self.nominal_angles.items()},
+        }
+        numbers = {"DIAMETRO_SFERA_MM": 0.0, **{f"ANGOLO_{pair}": 90.0 for pair in self.nominal_angles}}
+        seen_sections = set()
+        seen_options = set()
+        face = None
+
+        for line_number, raw_line in enumerate(lines, 1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                header = line[1:].upper().split()
+                if header and header[0] == "DATUM":
+                    if len(header) != 2 or header[1] not in points:
+                        raise ValueError(f"Riga {line_number}: usare # DATUM A, # DATUM B o # DATUM C.")
+                    face = header[1]
+                    if face in seen_sections:
+                        raise ValueError(f"Riga {line_number}: sezione Datum {face} duplicata.")
+                    seen_sections.add(face)
+                continue
+
+            if "=" in line:
+                key, value = (part.strip().upper() for part in line.split("=", 1))
+                if key in seen_options:
+                    raise ValueError(f"Riga {line_number}: impostazione {key} duplicata.")
+                seen_options.add(key)
+                if key in face_modes:
+                    if value not in self.POINT_MODES:
+                        raise ValueError(f"Riga {line_number}: {key} deve essere CONTATTO o CENTRO_SFERA.")
+                    face_modes[key] = value
+                elif key in face_sides:
+                    if value not in self.SIDE_VECTORS:
+                        raise ValueError(f"Riga {line_number}: {key} deve essere +X, -X, +Y, -Y, +Z o -Z.")
+                    face_sides[key] = value
+                elif key in numeric_fields:
+                    field = numeric_fields[key]
+                    try:
+                        number = parse_float_input(value)
+                    except ValueError as e:
+                        raise ValueError(f"Riga {line_number}: valore numerico non valido per {key}.") from e
+                    if not field.minimum() <= number <= field.maximum():
+                        raise ValueError(f"Riga {line_number}: valore di {key} fuori intervallo.")
+                    numbers[key] = round(number, field.decimals())
+                else:
+                    raise ValueError(f"Riga {line_number}: impostazione {key} sconosciuta.")
+                continue
+
+            if face is None:
+                raise ValueError(f"Riga {line_number}: manca l’intestazione # DATUM prima dei punti.")
+            try:
+                values = [parse_float_input(part) for part in line.split()]
+            except ValueError as e:
+                raise ValueError(f"Riga {line_number}, Datum {face}: coordinata XYZ non valida.") from e
+            if len(values) != 3 or not all(math.isfinite(value) for value in values):
+                raise ValueError(f"Riga {line_number}, Datum {face}: indicare tre coordinate XYZ finite.")
+            points[face].append(values)
+
+        for face, rows in points.items():
+            if len(rows) < 3:
+                raise ValueError(f"Datum {face}: inserire almeno tre punti sotto # DATUM {face}.")
+        if "CENTRO_SFERA" in face_modes.values() and numbers["DIAMETRO_SFERA_MM"] <= 0:
+            raise ValueError("Indicare DIAMETRO_SFERA_MM maggiore di zero per compensare i centri sfera.")
+
+        for key, field in numeric_fields.items():
+            field.setValue(numbers[key])
+        for face, rows in points.items():
+            table = self.plane_widgets[face].table
+            table.clearContents()
+            table.setRowCount(max(5, len(rows)))
+            for row, point in enumerate(rows):
+                for column, coordinate in enumerate(point):
+                    table.setItem(row, column, QTableWidgetItem(str(coordinate)))
+            mode = self.point_modes[face]
+            mode.setCurrentIndex(mode.findData(face_modes[f"MODO_{face}"]))
+            self.probe_sides[face].setCurrentText(face_sides[f"LATO_{face}"])
+
+        self.clear_output()
+        self.tabs.setCurrentIndex(0)
+
+    def calculate_all(self):
+        self.clear_output()
+        diameter = self.diameter.value()
+        if self.diameter.isEnabled() and diameter <= 0:
+            QMessageBox.warning(self, "Calcolo", "Indicare il diametro della sfera, maggiore di zero.")
             return
 
+        fits = {}
+        normals = {}
+        shifts = {}
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(content)
-            QMessageBox.information(self, "Salvataggio", "File salvato correttamente.")
-        except Exception as e:
-            QMessageBox.critical(self, "Errore salvataggio", str(e))
+            for face, widget in self.plane_widgets.items():
+                try:
+                    fit = widget.get_result(reject_collinear=True)
+                except (ValueError, np.linalg.LinAlgError) as e:
+                    raise ValueError(f"Datum {face}: {e}") from e
+
+                side = self.probe_sides[face].currentText()
+                alignment = float(fit.normal @ self.SIDE_VECTORS[side])
+                if abs(alignment) < 1e-6:
+                    raise ValueError(f"Datum {face}: scegliere un lato di tastatura coerente con la normale alla faccia.")
+                normal = fit.normal if alignment > 0 else -fit.normal
+                radius = diameter / 2 if self.point_modes[face].currentData() == "CENTRO_SFERA" else 0.0
+                fits[face] = fit
+                normals[face] = normal
+                shifts[face] = -radius * normal
+
+            plane_points = np.array([fit.point + shifts[face] for face, fit in fits.items()])
+            frame = build_frame_from_three_planes(np.array(list(normals.values())), plane_points)
+        except (ValueError, np.linalg.LinAlgError) as e:
+            QMessageBox.critical(self, "Calcolo", str(e))
+            return
+
+        self.show_report(frame, fits, normals, shifts)
+        self.tabs.setCurrentIndex(1)
+
+    def show_report(self, frame, fits, normals, shifts):
+        label, rotation_lines = build_rotation_output(frame.R, self.rotation_output_mode.currentData())
+        warnings = build_angle_output_warning(label, rotation_lines)
+        lines = build_space_output_lines(frame.origin, label, rotation_lines, warnings)
+        lines.extend([
+            "RIFERIMENTO REALE",
+            f"Vertice A–B–C = {format_vec(frame.origin)} mm",
+            f"Asse X = {format_vec(frame.X)}",
+            f"Asse Y = {format_vec(frame.Y)}",
+            f"Asse Z = {format_vec(frame.Z)}",
+            "",
+            "ANGOLI INTERNI",
+        ])
+        for pair, field in self.nominal_angles.items():
+            first, second = pair
+            cosine = float(np.clip(-np.dot(normals[first], normals[second]), -1.0, 1.0))
+            measured = math.degrees(math.acos(cosine))
+            nominal = field.value()
+            lines.append(
+                f"{first}–{second}: misurato {measured:.6f}°, nominale {nominal:.3f}°, "
+                f"scostamento {abs(measured - nominal):.6f}°"
+            )
+
+        lines.extend(["", "QUALITÀ DELLE FACCE"])
+        thresholds = self.thresholds.values()
+        severity = 0
+        for face, fit in fits.items():
+            mode = self.point_modes[face].currentText()
+            side = self.probe_sides[face].currentText()
+            lines.append(f"Datum {face}: {mode}, lato {side}, {fit.num_points} punti.")
+            lines.append(f"  Spostamento piano = {format_vec(shifts[face])} mm")
+            lines.append(
+                f"  RMS = {fit.rms:.6f} mm, Max = {fit.max_residual:.6f} mm, "
+                f"area indicativa = {fit.area_indicator:.6f} mm²"
+            )
+            if fit.rms > thresholds["plane_rms_critical"]:
+                lines.append(f"  CRITICAL: errore di fit Datum {face} oltre soglia critica.")
+                severity = max(severity, 2)
+            elif fit.rms > thresholds["plane_rms_warning"]:
+                lines.append(f"  WARNING: errore di fit Datum {face} oltre soglia warning.")
+                severity = max(severity, 1)
+            if fit.area_indicator < thresholds["plane_area_warning"]:
+                lines.append(f"  WARNING: distribuire meglio i punti del Datum {face}.")
+                severity = max(severity, 1)
+
+        status, color = [("OK", "#e9f9e9"), ("WARNING", "#fff7dd"), ("CRITICAL", "#ffe5e5")][severity]
+        lines.extend([
+            "",
+            f"QUALITY STATUS = {status}",
+            "",
+            "MATRICE R",
+            format_matrix(frame.R),
+            "",
+            "MATRICE T",
+            format_matrix(homogeneous_from_rt(frame.R, frame.origin)),
+        ])
+        self.output.setPlainText("\n".join(lines))
+        self.output.setStyleSheet(f"background:{color}; font-family: Consolas, monospace; font-size: 12px;")
+        self.save_btn.setEnabled(True)
 
 
 # ============================================================
@@ -2435,6 +2784,7 @@ class StartWindow(QWidget):
         self.stack = QStackedWidget()
         self.two_holes_tool = None
         self.cylinder_page = None
+        self.three_face_page = None
 
         main_layout = QVBoxLayout(self)
         main_layout.addWidget(self.stack)
@@ -2495,16 +2845,19 @@ class StartWindow(QWidget):
 
         self.two_holes_btn = self.build_choice_button("Trasforma due fori")
         self.cylinder_btn = self.build_choice_button("Trasforma cilindro")
-        self.on_demand_btn = self.build_choice_button("On demand")
+        self.three_face_btn = self.build_choice_button("Trasforma tre facce")
+        buttons = (self.two_holes_btn, self.cylinder_btn, self.three_face_btn)
 
         if datum_pixmap.isNull():
             missing_label = QLabel("Immagine datum.png non trovata.")
             missing_label.setAlignment(Qt.AlignCenter)
             missing_label.setStyleSheet("color: #900; font-weight: bold;")
             layout.addWidget(missing_label, 1)
+            for button in buttons:
+                choices_row.addWidget(button)
+            layout.addLayout(choices_row)
         else:
             segment_width = datum_pixmap.width() // 3
-            buttons = [self.two_holes_btn, self.cylinder_btn, self.on_demand_btn]
             for idx, button in enumerate(buttons):
                 column = QVBoxLayout()
                 column.setSpacing(8)
@@ -2527,13 +2880,9 @@ class StartWindow(QWidget):
 
             layout.addLayout(choices_row, 1)
 
-        for button in (self.two_holes_btn, self.cylinder_btn, self.on_demand_btn):
-            button.setMinimumHeight(30)
-            button.setStyleSheet("font-size: 12px; font-weight: bold;")
-
         self.two_holes_btn.clicked.connect(self.open_two_holes_tool)
         self.cylinder_btn.clicked.connect(self.open_cylinder_placeholder)
-        self.on_demand_btn.clicked.connect(self.show_on_demand_message)
+        self.three_face_btn.clicked.connect(self.open_three_face_tool)
 
         footer = QLabel("This software is licensed by SiRe, VAT No. IT01314390251, for use by Wire Trading.")
         footer.setAlignment(Qt.AlignCenter)
@@ -2561,15 +2910,11 @@ class StartWindow(QWidget):
 
         self.stack.setCurrentWidget(self.cylinder_page)
 
-    def show_on_demand_message(self):
-        QMessageBox.information(
-            self,
-            "Modulo on demand",
-            "Modulo disponibile su richiesta.\n\n"
-            "Questa configurazione datum richiede una procedura dedicata.\n"
-            "Contattare Wire Trading e SiRe per valutare l'attivazione o lo sviluppo "
-            "del modulo specifico per il componente."
-        )
+    def open_three_face_tool(self):
+        if self.three_face_page is None:
+            self.three_face_page = ThreeFaceFrameTool(lambda: self.stack.setCurrentIndex(0))
+            self.stack.addWidget(self.three_face_page)
+        self.stack.setCurrentWidget(self.three_face_page)
 
 
 # ============================================================
